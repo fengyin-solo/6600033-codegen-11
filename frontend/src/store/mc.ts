@@ -26,6 +26,57 @@ export interface HypTestResult {
   significant: boolean
   alpha: number
   df?: number
+  group1Stats?: { mean: number; std: number; count: number }
+  group2Stats?: { mean: number; std: number; count: number }
+}
+
+export interface KeyMetrics {
+  mean: number
+  std: number
+  min: number
+  max: number
+  median: number
+  q1: number
+  q3: number
+}
+
+export interface ExperimentReport {
+  id: string
+  title: string
+  createdAt: string
+  scenario: MCScenario
+  iterations: number
+  simulationResult: {
+    estimate: number
+    trueValue?: number
+    error?: number
+    keyMetrics: KeyMetrics
+    convergenceData: [number, number][]
+    histogramData: { xAxis: number[]; data: number[] }
+  }
+  testResult?: HypTestResult & {
+    conclusion: string
+    group1Data: number[]
+    group2Data: number[]
+  }
+  notes?: string
+}
+
+function calculateKeyMetrics(samples: number[]): KeyMetrics {
+  const sorted = [...samples].sort((a, b) => a - b)
+  const n = sorted.length
+  const mean = sorted.reduce((a, b) => a + b, 0) / n
+  const std = Math.sqrt(sorted.reduce((s, x) => s + (x - mean) ** 2, 0) / (n - 1 || 1))
+  const min = sorted[0]
+  const max = sorted[n - 1]
+  const median = n % 2 === 0 ? (sorted[n / 2 - 1] + sorted[n / 2]) / 2 : sorted[(n - 1) / 2]
+  const q1 = sorted[Math.floor(n * 0.25)]
+  const q3 = sorted[Math.floor(n * 0.75)]
+  return { mean, std, min, max, median, q1, q3 }
+}
+
+function generateId(): string {
+  return 'rpt_' + Date.now().toString(36) + Math.random().toString(36).substr(2, 6)
 }
 
 function normalRandom(): number {
@@ -106,12 +157,30 @@ export const SCENARIOS: MCScenario[] = [
   { id: 'gambler', name: '赌徒破产', description: '不利赌局下资金耗尽概率估算', params: { p: 0.45, bankroll: 50, goal: 100 }, category: '概率' }
 ]
 
+const STORAGE_KEY = 'mc_experiment_reports'
+
+function loadReports(): ExperimentReport[] {
+  try {
+    const data = localStorage.getItem(STORAGE_KEY)
+    return data ? JSON.parse(data) : []
+  } catch {
+    return []
+  }
+}
+
 export const useMCStore = defineStore('mc', () => {
   const currentScenario = ref<MCScenario>(SCENARIOS[0])
   const iterations = ref(1000)
   const result = ref<MCResult | null>(null)
   const testResult = ref<HypTestResult | null>(null)
   const isRunning = ref(false)
+  const lastTestData = ref<{ group1: number[]; group2: number[] } | null>(null)
+  const reports = ref<ExperimentReport[]>(loadReports())
+  const currentReportId = ref<string | null>(null)
+
+  function persistReports() {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(reports.value))
+  }
 
   function runSimulation() {
     isRunning.value = true
@@ -128,7 +197,17 @@ export const useMCStore = defineStore('mc', () => {
     const t = (m1 - m2) / se
     const df = Math.round((v1 / n1 + v2 / n2) ** 2 / ((v1 / n1) ** 2 / (n1 - 1) + (v2 / n2) ** 2 / (n2 - 1)))
     const pValue = 2 * (1 - Math.min(0.9999, Math.abs(t) / (Math.abs(t) + Math.sqrt(df))))
-    testResult.value = { testType: 'Welch T检验', statistic: Math.round(t * 1000) / 1000, pValue: Math.round(pValue * 10000) / 10000, significant: pValue < 0.05, alpha: 0.05, df }
+    lastTestData.value = { group1: g1, group2: g2 }
+    testResult.value = {
+      testType: 'Welch T检验',
+      statistic: Math.round(t * 1000) / 1000,
+      pValue: Math.round(pValue * 10000) / 10000,
+      significant: pValue < 0.05,
+      alpha: 0.05,
+      df,
+      group1Stats: { mean: m1, std: Math.sqrt(v1), count: n1 },
+      group2Stats: { mean: m2, std: Math.sqrt(v2), count: n2 }
+    }
   }
 
   function setScenario(s: MCScenario) { currentScenario.value = s; result.value = null }
@@ -148,5 +227,116 @@ export const useMCStore = defineStore('mc', () => {
     return { xAxis: Array.from({ length: bins }, (_, i) => Math.round((mn + i * bs) * 100) / 100), data: counts }
   })
 
-  return { currentScenario, iterations, result, testResult, isRunning, convergenceData, histogramData, runSimulation, runTest, setScenario }
+  const currentReport = computed(() => {
+    if (!currentReportId.value) return null
+    return reports.value.find(r => r.id === currentReportId.value) || null
+  })
+
+  const sortedReports = computed(() => {
+    return [...reports.value].sort((a, b) =>
+      new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    )
+  })
+
+  function generateReport(title?: string, notes?: string): ExperimentReport | null {
+    if (!result.value) return null
+    const keyMetrics = calculateKeyMetrics(result.value.samples)
+    const report: ExperimentReport = {
+      id: generateId(),
+      title: title || `${currentScenario.value.name} - ${new Date().toLocaleString('zh-CN')}`,
+      createdAt: new Date().toISOString(),
+      scenario: { ...currentScenario.value },
+      iterations: iterations.value,
+      simulationResult: {
+        estimate: result.value.estimate,
+        trueValue: result.value.trueValue,
+        error: result.value.error,
+        keyMetrics,
+        convergenceData: convergenceData.value.slice(),
+        histogramData: JSON.parse(JSON.stringify(histogramData.value))
+      },
+      notes
+    }
+    if (testResult.value && lastTestData.value) {
+      const conclusion = testResult.value.significant
+        ? `在显著性水平 α=${testResult.value.alpha} 下，两组样本存在统计学显著差异（p=${testResult.value.pValue} < 0.05），拒绝原假设。`
+        : `在显著性水平 α=${testResult.value.alpha} 下，两组样本无统计学显著差异（p=${testResult.value.pValue} ≥ 0.05），不拒绝原假设。`
+      report.testResult = {
+        ...testResult.value,
+        conclusion,
+        group1Data: lastTestData.value.group1.slice(),
+        group2Data: lastTestData.value.group2.slice()
+      }
+    }
+    return report
+  }
+
+  function saveReport(report: ExperimentReport) {
+    reports.value.push(report)
+    persistReports()
+    currentReportId.value = report.id
+  }
+
+  function deleteReport(id: string) {
+    const idx = reports.value.findIndex(r => r.id === id)
+    if (idx !== -1) {
+      reports.value.splice(idx, 1)
+      persistReports()
+      if (currentReportId.value === id) currentReportId.value = null
+    }
+  }
+
+  function exportReportJSON(id: string): string | null {
+    const report = reports.value.find(r => r.id === id)
+    if (!report) return null
+    return JSON.stringify(report, null, 2)
+  }
+
+  function downloadReportJSON(id: string) {
+    const json = exportReportJSON(id)
+    if (!json) return
+    const report = reports.value.find(r => r.id === id)
+    const blob = new Blob([json], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `experiment-report-${report?.id || id}.json`
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    URL.revokeObjectURL(url)
+  }
+
+  function generateShareLink(id: string): string {
+    const report = reports.value.find(r => r.id === id)
+    if (!report) return ''
+    const encoded = btoa(unescape(encodeURIComponent(JSON.stringify(report))))
+    return `${window.location.origin}${window.location.pathname}?share=${encoded}`
+  }
+
+  function loadReportFromShare(encoded: string): ExperimentReport | null {
+    try {
+      const json = decodeURIComponent(escape(atob(encoded)))
+      const report = JSON.parse(json) as ExperimentReport
+      if (report && report.id && report.scenario) return report
+    } catch {
+      return null
+    }
+    return null
+  }
+
+  function setCurrentReport(id: string | null) {
+    currentReportId.value = id
+  }
+
+  return {
+    currentScenario, iterations, result, testResult, isRunning,
+    reports, currentReportId, currentReport, sortedReports, lastTestData,
+    convergenceData, histogramData,
+    runSimulation, runTest, setScenario,
+    generateReport, saveReport, deleteReport,
+    exportReportJSON, downloadReportJSON,
+    generateShareLink, loadReportFromShare,
+    setCurrentReport
+  }
 })
